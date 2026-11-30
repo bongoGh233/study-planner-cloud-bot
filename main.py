@@ -25,7 +25,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_ID = str(os.environ.get("CHAT_ID", ""))
 SHARED_SECRET = os.environ.get("SHARED_SECRET", "")
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").rstrip("/")
-DATA_FILE = os.environ.get("DATA_FILE", "/data/study.json")
+DATA_FILE = os.environ.get("DATA_FILE", "study_data.json")
 
 _lock = threading.Lock()
 

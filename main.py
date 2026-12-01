@@ -15,6 +15,7 @@ CHAT_ID = str(os.environ.get("CHAT_ID", "")).strip()
 SHARED_SECRET = os.environ.get("SHARED_SECRET", "")
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").rstrip("/")
 DATA_FILE = os.environ.get("DATA_FILE", "study_data.json")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 _lock = threading.Lock()
 
@@ -26,7 +27,7 @@ def _load():
     except (OSError, ValueError):
         return {"courses": [], "agenda": [], "stats": {}, "updated_at": None,
                 "mutations": [], "mutation_seq": 0, "settings": {}, "chat_id": "",
-                "flashcards": [], "quiz": {}}
+                "flashcards": [], "quiz": {}, "context": {}}
 
 
 def _save(data):
@@ -106,13 +107,23 @@ def _answer(text, data):
     items = sorted((r for r in agenda
                     if datetime.fromisoformat(r["start"]).date() == day), key=lambda r: r["start"])
     if not items:
-        return f"{day:%A %d %b}: nothing planned."
-    lines = [f"{day:%A %d %b}"]
-    for r in items:
-        st = datetime.fromisoformat(r["start"]); en = datetime.fromisoformat(r["end"])
-        mark = "   <- now" if st <= now < en else ""
-        lines.append(f"{st:%H:%M}-{en:%H:%M}  {r.get('kind', 'item').title()}: {r.get('course', '')}{mark}")
-    return "\n".join(lines)
+        base = f"{day:%A %d %b}: nothing planned."
+    else:
+        lines = [f"{day:%A %d %b}"]
+        for r in items:
+            st = datetime.fromisoformat(r["start"]); en = datetime.fromisoformat(r["end"])
+            mark = "   <- now" if st <= now < en else ""
+            lines.append(f"{st:%H:%M}-{en:%H:%M}  {r.get('kind', 'item').title()}: {r.get('course', '')}{mark}")
+        base = "\n".join(lines)
+    # Proactive suggestions.
+    s = stats or {}
+    skipped = s.get("skipped_week", 0)
+    missed = s.get("missed_week", 0)
+    if skipped and skipped >= 2:
+        base += f"\n\n💡 You skipped {skipped} session(s) this week. Reply 'reschedule skipped' to move them."
+    if missed and missed >= 2:
+        base += f"\n\n⚠️ {missed} session(s) were missed. Reply 'reschedule skipped' to recover them."
+    return base
 
 
 def _telegram_call(method, fields=None):
@@ -216,6 +227,70 @@ def _handle_quiz_answer(chat, text):
         _send(chat, f"Not quite. ❌\nCorrect answer: {qz.get('answer')}\n\nSend 'quiz' to try again.")
 
 
+def _update_context(chat, text, data):
+    try:
+        low = (text or "").lower()
+        # detect course mentioned
+        courses = data.get("courses", []) or []
+        last_course = None
+        for c in courses:
+            if c.get("name", "").lower() in low:
+                last_course = c.get("name")
+                break
+        # detect session time mentioned
+        import re as _re
+        m = _re.search(r"\b(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b", low)
+        last_session = None
+        if m:
+            last_session = m.group(1)
+        with _lock:
+            d = _load()
+            ctx = d.get("context", {}) or {}
+            if last_course:
+                ctx["last_course"] = last_course
+            if last_session:
+                ctx["last_session_start"] = last_session
+            ctx["updated_at"] = datetime.now().isoformat()
+            d["context"] = ctx
+            _save(d)
+    except Exception:
+        pass
+
+
+def _transcribe_voice(file_id):
+    # Download the voice file from Telegram.
+    info = _telegram_call("getFile", {"file_id": file_id})
+    if not info.get("ok"):
+        raise RuntimeError(info.get("error", "getFile failed"))
+    file_path = info["result"]["file_path"]
+    url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+    tmp = os.path.join(os.path.dirname(DATA_FILE) or ".", "voice.ogg")
+    with urllib.request.urlopen(url, timeout=30) as r:
+        with open(tmp, "wb") as f:
+            f.write(r.read())
+    # Transcribe via OpenAI Whisper.
+    boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
+    with open(tmp, "rb") as f:
+        audio_data = f.read()
+    body = (f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="voice.ogg"\r\n'
+            f"Content-Type: audio/ogg\r\n\r\n").encode() + audio_data + (
+            f"\r\n--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="model"\r\n\r\n'
+            f"whisper-1\r\n--{boundary}--\r\n").encode()
+    req = urllib.request.Request(
+        "https://api.openai.com/v1/audio/transcriptions", data=body, method="POST",
+        headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
+                 "Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        res = json.loads(r.read())
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    return (res.get("text") or "").strip()
+
+
 def _handle_update(upd):
     print("RECEIVED UPDATE:", json.dumps(upd)[:500], flush=True)
     cq = upd.get("callback_query")
@@ -249,8 +324,24 @@ def _handle_update(upd):
         return
 
     msg = upd.get("message") or upd.get("channel_post") or {}
-    text = msg.get("text")
     chat = str((msg.get("chat") or {}).get("id", ""))
+    # Voice message handling.
+    if "voice" in msg and not msg.get("text"):
+        if not OPENAI_API_KEY:
+            _send(chat, "Voice transcription isn't configured. Set OPENAI_API_KEY in Render, "
+                        "or type your question as text.")
+            return
+        try:
+            text = _transcribe_voice(msg["voice"]["file_id"])
+        except Exception as e:
+            _send(chat, f"Couldn't transcribe voice: {e}")
+            return
+        if not text:
+            _send(chat, "Couldn't understand the audio. Try again.")
+            return
+        _send(chat, f"You said: {text}")
+    else:
+        text = msg.get("text")
     print("chat=", chat, "CHAT_ID=", CHAT_ID, "text=", text, flush=True)
     if not text:
         print("ignored (no text)", flush=True)
@@ -272,7 +363,21 @@ def _handle_update(upd):
         _handle_quiz_answer(chat, text)
         return
     data = _load()
+    # Context memory: resolve "it/that/this" follow-ups.
+    ctx = data.get("context", {}) or {}
     low = text.lower()
+    if any(w in low for w in (" it ", " it.", " it?", "that", "this")) or low.startswith(("move it", "skip it", "rate it", "move that", "skip that")):
+        # Substitute last known session time / course into the text for command parsing.
+        last_session = ctx.get("last_session_start")
+        last_course = ctx.get("last_course")
+        if last_session and ("move it" in low or "move that" in low or "move this" in low):
+            text = text.replace("it", last_session).replace("that", last_session).replace("this", last_session)
+            low = text.lower()
+        if last_course and ("rate it" in low or "rate that" in low):
+            text = f"{text} {last_course}"
+            low = text.lower()
+    # Update context after answering (store any course/session mentioned).
+    _update_context(chat, text, data)
     mutation = None
     if "skip" in low and ("everything" in low or "all" in low or "until" in low):
         mutation = {"type": "skip_range", "payload": {"text": text}}

@@ -2,6 +2,7 @@
 answering even when your laptop is off. Pure standard library: no pip install needed."""
 import json
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta
@@ -383,7 +384,9 @@ def _class_reply(course, text):
                 "ok", "okay", "cool", "amazing", "helpful", "productive")
     negative = ("bad", "terrible", "boring", "confusing", "hard", "difficult", "hate",
                 "hated", "lost", "didn't understand", "did not understand", "tough",
-                "stressful", "awful", "worst", "waste", "dumb", "messy", "rushed")
+                "stressful", "awful", "worst", "waste", "dumb", "messy", "rushed",
+                "not good", "not great", "wasn't good", "wasn't great", "didn't like",
+                "did not like", "not helpful")
     tired = ("tired", "sleepy", "exhausted", "drained", "long", "heavy", "overwhelmed")
     missed = ("missed", "absent", "didn't go", "did not go", "skipped", "not there")
     if any(w in t for w in missed):
@@ -463,11 +466,13 @@ def _handle_update(upd):
         phase = cp.get("phase")
         course = cp.get("course", "class") or "class"
         if phase == "on_way":
-            yes = any(w in low for w in ("yes", "yeah", "yep", "on my way", "omw",
-                                         "going", "heading", "almost there", "i am",
-                                         "i'm", "sure", "ok", "okay"))
-            no = any(w in low for w in ("no", "can't", "cannot", "not going", "skip",
-                                        "miss", "won't", "late", "absent", "sick"))
+            words = set(re.findall(r"[a-z']+", low))
+            yes = bool(words & {"yes", "yeah", "yep", "omw", "going", "heading",
+                                "sure", "ok", "okay"}) or "on my way" in low \
+                or "almost there" in low
+            no = bool(words & {"no", "cannot", "can't", "skip", "skip", "miss",
+                               "missing", "absent", "sick", "won't", "late"}) \
+                or "not going" in low or "can not" in low
             if no:
                 reply = (f"Okay, noted — you're missing {course} today. Ask a classmate "
                          f"for the notes and I'll help you review the topic later.")

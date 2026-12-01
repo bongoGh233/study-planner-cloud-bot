@@ -1,23 +1,12 @@
 """Cloud Study Bot - runs on a host (Render/Fly/etc.) so your Telegram bot keeps
-answering even when your laptop is off. Pure standard library: no pip install needed.
-
-Deploy this folder, set the environment variables below, and point Telegram at it.
-
-Env vars:
-  BOT_TOKEN        - your Telegram bot token
-  CHAT_ID          - your Telegram chat id
-  SHARED_SECRET    - a password the laptop uses to authenticate sync requests
-  WEBHOOK_URL      - public https URL of this service (e.g. https://yourapp.onrender.com)
-  DATA_FILE        - where to store data (default /data/study.json; use a persistent disk)
-  PORT             - port to listen on (default 8000; Render sets this)
-"""
+answering even when your laptop is off. Pure standard library: no pip install needed."""
 import json
 import os
 import threading
 import time
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse
 import urllib.request
 import urllib.parse
 
@@ -36,7 +25,8 @@ def _load():
             return json.load(f)
     except (OSError, ValueError):
         return {"courses": [], "agenda": [], "stats": {}, "updated_at": None,
-                "mutations": [], "mutation_seq": 0, "settings": {}}
+                "mutations": [], "mutation_seq": 0, "settings": {}, "chat_id": "",
+                "flashcards": [], "quiz": {}}
 
 
 def _save(data):
@@ -53,6 +43,26 @@ def _auth(headers):
     return True
 
 
+def _effective_chat_id():
+    if CHAT_ID:
+        return CHAT_ID
+    d = _load()
+    return str(d.get("chat_id", "") or "")
+
+
+def _queue_mutation(mutation):
+    with _lock:
+        d = _load()
+        d.setdefault("mutations", [])
+        d["mutation_seq"] = d.get("mutation_seq", 0) + 1
+        mutation["id"] = d["mutation_seq"]
+        mutation["created_at"] = datetime.now().isoformat()
+        mutation["applied"] = False
+        d["mutations"].append(mutation)
+        _save(d)
+    return mutation["id"]
+
+
 def _answer(text, data):
     courses = data.get("courses", [])
     agenda = data.get("agenda", [])
@@ -61,7 +71,8 @@ def _answer(text, data):
     q = (text or "").lower().strip()
     if not q or q in ("start", "help", "menu", "hi", "hello", "hey", "commands"):
         return ("I can answer: today/tomorrow/Wednesday schedule, next class/study, "
-                "how many minutes left, this week, exams, progress. Add a course name to narrow down.")
+                "how many minutes left, this week, exams, progress, quiz. "
+                "Add a course name to narrow down.")
     if "thank" in q:
         return "You're welcome! Keep going."
     if any(w in q for w in ("streak", "progress", "how am i doing", "hours studied")):
@@ -114,20 +125,129 @@ def _telegram_call(method, fields=None):
         return {"ok": False, "error": str(e)}
 
 
-def _send(chat_id, text):
-    _telegram_call("sendMessage", {"chat_id": chat_id, "text": text[:4000]})
+def _send(chat_id, text, reply_markup=None):
+    fields = {"chat_id": chat_id, "text": text[:4000]}
+    if reply_markup:
+        fields["reply_markup"] = json.dumps(reply_markup)
+    _telegram_call("sendMessage", fields)
 
 
-def _effective_chat_id():
-    # Prefer env var; fall back to persisted value from data file.
-    if CHAT_ID:
-        return CHAT_ID
+def _answer_cb(cb_id):
+    _telegram_call("answerCallbackQuery", {"callback_query_id": cb_id})
+
+
+def _queue_mutation(mutation):
+    return _queue_mutation_impl(mutation)
+
+
+def _queue_mutation_impl(mutation):
+    with _lock:
+        d = _load()
+        d.setdefault("mutations", [])
+        d["mutation_seq"] = d.get("mutation_seq", 0) + 1
+        mutation["id"] = d["mutation_seq"]
+        mutation["created_at"] = datetime.now().isoformat()
+        mutation["applied"] = False
+        d["mutations"].append(mutation)
+        _save(d)
+    return mutation["id"]
+
+
+def _inline_buttons_for(text, q):
+    low = (q or "").lower()
+    if any(w in low for w in ("today", "tomorrow", "monday", "tuesday", "wednesday",
+                              "thursday", "friday", "saturday", "sunday")) or "what do i have" in low:
+        return {"inline_keyboard": [
+            [{"text": "⏭ Skip next", "callback_data": "skip_next"},
+             {"text": "⭐ Rate 4", "callback_data": "rate_4"},
+             {"text": "⭐ Rate 5", "callback_data": "rate_5"}]]}
+    return None
+
+
+# ---------- flashcard quiz state ----------
+def _quiz_in_progress(chat):
     d = _load()
-    return str(d.get("chat_id", "") or "")
+    qz = d.get("quiz", {}) or {}
+    return qz.get("chat") == chat and qz.get("card_id") is not None
+
+
+def _quiz_question(chat):
+    d = _load()
+    cards = d.get("flashcards", []) or []
+    # pick first card not reviewed today? simple: first card
+    if not cards:
+        return "No flashcards yet. Add some in the planner (tab 5)."
+    # choose a card: prefer one not currently in quiz
+    qz = d.get("quiz", {}) or {}
+    card = None
+    for c in cards:
+        if qz.get("card_id") != c.get("id"):
+            card = c
+            break
+    if card is None:
+        card = cards[0]
+    with _lock:
+        dd = _load()
+        dd["quiz"] = {"chat": chat, "card_id": card.get("id"),
+                      "question": card.get("question"), "answer": card.get("answer")}
+        _save(dd)
+    return f"Flashcard:\n{card.get('question')}\n\nReply with your answer."
+
+
+def _handle_quiz_answer(chat, text):
+    d = _load()
+    qz = d.get("quiz", {}) or {}
+    if qz.get("chat") != chat:
+        return
+    correct_ans = (qz.get("answer") or "").strip().lower()
+    user_ans = (text or "").strip().lower()
+    ok = (user_ans == correct_ans) or (correct_ans in user_ans) or (user_ans in correct_ans)
+    card_id = qz.get("card_id")
+    # queue a review mutation for the laptop
+    _queue_mutation({"type": "review_flashcard",
+                     "payload": {"card_id": card_id, "correct": bool(ok)}})
+    with _lock:
+        dd = _load()
+        dd["quiz"] = {}
+        _save(dd)
+    if ok:
+        _send(chat, f"Correct! ✅\nAnswer: {qz.get('answer')}\n\nSend 'quiz' for next card.")
+    else:
+        _send(chat, f"Not quite. ❌\nCorrect answer: {qz.get('answer')}\n\nSend 'quiz' to try again.")
 
 
 def _handle_update(upd):
     print("RECEIVED UPDATE:", json.dumps(upd)[:500], flush=True)
+    cq = upd.get("callback_query")
+    if cq:
+        cb_id = cq.get("id")
+        cb_data = cq.get("data", "")
+        msg = cq.get("message") or {}
+        chat = str((msg.get("chat") or {}).get("id", ""))
+        _answer_cb(cb_id)
+        effective = _effective_chat_id()
+        if not effective:
+            with _lock:
+                d = _load()
+                d["chat_id"] = chat
+                _save(d)
+            effective = chat
+        if chat != effective:
+            _send(chat, "Not authorized.")
+            return
+        if cb_data == "skip_next":
+            _queue_mutation({"type": "skip", "payload": {"text": "skip tonight"}})
+            _send(chat, "Queued: skip next session.")
+        elif cb_data.startswith("rate_"):
+            rating = cb_data.split("_", 1)[1]
+            _queue_mutation({"type": "rate", "payload": {"text": f"rate my last session {rating}"}})
+            _send(chat, f"Queued: rate last session {rating}/5.")
+        elif cb_data == "quiz":
+            _send(chat, _quiz_question(chat))
+        elif cb_data == "noop":
+            pass
+        return
+
     msg = upd.get("message") or upd.get("channel_post") or {}
     text = msg.get("text")
     chat = str((msg.get("chat") or {}).get("id", ""))
@@ -137,7 +257,6 @@ def _handle_update(upd):
         return
     effective = _effective_chat_id()
     if not effective:
-        # Auto-configure on first message and persist it.
         with _lock:
             d = _load()
             d["chat_id"] = chat
@@ -146,13 +265,20 @@ def _handle_update(upd):
         print("auto-configured chat_id=", chat, flush=True)
     if chat != effective:
         _send(chat, f"This chat isn't authorized. Your chat ID is {chat}. "
-                    f"Set CHAT_ID={chat} in Render, or send a message from the authorized chat.")
+                    f"Set CHAT_ID={chat} in Render.")
         print("ignored (chat mismatch)", flush=True)
+        return
+    if _quiz_in_progress(chat) and text.strip().lower() not in ("quiz", "flashcard", "card", "help"):
+        _handle_quiz_answer(chat, text)
         return
     data = _load()
     low = text.lower()
     mutation = None
-    if "skip" in low:
+    if "skip" in low and ("everything" in low or "all" in low or "until" in low):
+        mutation = {"type": "skip_range", "payload": {"text": text}}
+    elif "move all" in low:
+        mutation = {"type": "move_day", "payload": {"text": text}}
+    elif "skip" in low:
         mutation = {"type": "skip", "payload": {"text": text}}
     elif "move" in low:
         mutation = {"type": "move", "payload": {"text": text}}
@@ -161,19 +287,16 @@ def _handle_update(upd):
     elif "rate" in low:
         mutation = {"type": "rate", "payload": {"text": text}}
     if mutation:
-        with _lock:
-            d = _load()
-            d.setdefault("mutations", [])
-            d["mutation_seq"] = d.get("mutation_seq", 0) + 1
-            mutation["id"] = d["mutation_seq"]
-            mutation["created_at"] = datetime.now().isoformat()
-            mutation["applied"] = False
-            d["mutations"].append(mutation)
-            _save(d)
-        _send(chat, "Queued. Your laptop will apply it when it's back online.")
+        _queue_mutation(mutation)
+        _send(chat, "Queued. Your laptop will apply it when it's back online.",
+              {"inline_keyboard": [[{"text": "⏭ Skip next", "callback_data": "skip_next"},
+                                    {"text": "⭐ Rate 4", "callback_data": "rate_4"}]]})
+        return
+    if "quiz" in low or "flashcard" in low or "card" in low:
+        _send(chat, _quiz_question(chat))
         return
     reply = _answer(text, data)
-    _send(chat, reply)
+    _send(chat, reply, _inline_buttons_for(text, text))
 
 
 def _read_body(handler):
@@ -225,6 +348,7 @@ class Handler(BaseHTTPRequestHandler):
                 d["agenda"] = body.get("agenda", d.get("agenda", []))
                 d["stats"] = body.get("stats", d.get("stats", {}))
                 d["settings"] = body.get("settings", d.get("settings", {}))
+                d["flashcards"] = body.get("flashcards", d.get("flashcards", []))
                 d["updated_at"] = datetime.now().isoformat()
                 pending = [m for m in d.get("mutations", []) if not m.get("applied")]
                 _save(d)

@@ -526,8 +526,58 @@ class Handler(BaseHTTPRequestHandler):
         print("HTTP:", *args, flush=True)
 
 
+def _reminder_loop():
+    """Background thread: send Telegram reminders even when laptop is off."""
+    sent = set()
+    while True:
+        try:
+            d = _load()
+            agenda = d.get("agenda", []) or []
+            now = datetime.now()
+            leads = [15, 5, 1]
+            for s in agenda:
+                try:
+                    st = datetime.fromisoformat(s["start"])
+                except (ValueError, TypeError):
+                    continue
+                mins = (st - now).total_seconds() / 60.0
+                if mins <= 0 or mins > 16:
+                    continue
+                lead = min((l for l in leads if mins <= l), default=None)
+                if lead is None:
+                    continue
+                ident = s.get("start", "") + "|" + s.get("course", "")
+                key = (ident, lead)
+                if key in sent:
+                    continue
+                # also check persisted sent set
+                persisted = set(tuple(x) for x in (d.get("sent_reminders") or []))
+                if key in persisted:
+                    continue
+                sent.add(key)
+                with _lock:
+                    dd = _load()
+                    dd.setdefault("sent_reminders", [])
+                    dd["sent_reminders"].append([ident, lead])
+                    # keep last 200
+                    dd["sent_reminders"] = dd["sent_reminders"][-200:]
+                    _save(dd)
+                course = s.get("course", "")
+                kind = s.get("kind", "study")
+                tail = "" if kind == "class" else " Save your work - study time."
+                msg = f"{kind.title()}: {course} starts in about {lead} minute(s) ({st:%H:%M}).{tail}"
+                _send(CHAT_ID, msg) if CHAT_ID else None
+                effective = _effective_chat_id()
+                if effective:
+                    _send(effective, msg)
+        except Exception as e:
+            print("reminder loop error:", e, flush=True)
+        time.sleep(60)
+
+
 def main():
     port = int(os.environ.get("PORT", "8000"))
+    threading.Thread(target=_reminder_loop, daemon=True).start()
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print(f"Cloud bot listening on port {port}", flush=True)
     httpd.serve_forever()

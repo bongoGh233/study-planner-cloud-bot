@@ -119,10 +119,13 @@ def _send(chat_id, text):
 
 
 def _handle_update(upd):
+    print("RECEIVED UPDATE:", json.dumps(upd)[:500], flush=True)
     msg = upd.get("message") or upd.get("channel_post") or {}
     text = msg.get("text")
     chat = str((msg.get("chat") or {}).get("id", ""))
+    print("chat=", chat, "CHAT_ID=", CHAT_ID, "text=", text, flush=True)
     if not text or chat != CHAT_ID:
+        print("ignored (chat mismatch or no text)", flush=True)
         return
     data = _load()
     low = text.lower()
@@ -229,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
             _respond(self, 404, {"error": "not found"})
 
     def log_message(self, *args):
-        pass
+        print("HTTP:", *args, flush=True)
 
 
 def main():

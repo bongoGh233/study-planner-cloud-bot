@@ -30,6 +30,7 @@ def _load():
                 "flashcards": [], "quiz": {}, "context": {},
                 "study_timer": None, "study_sessions": [],
                 "study_alarm": None, "alarm_acknowledged": [],
+                "class_prompt": None, "class_prompted": [], "class_ended": [],
                 "guardian_status": {}}
 
 
@@ -374,6 +375,33 @@ def _transcribe_voice(file_id):
     return (res.get("text") or "").strip()
 
 
+def _class_reply(course, text):
+    """Turn the user's answer after class into a short, relevant reply."""
+    t = (text or "").lower()
+    positive = ("good", "great", "awesome", "interesting", "easy", "loved", "love",
+                "enjoyed", "fun", "understood", "clear", "nice", "fine", "well",
+                "ok", "okay", "cool", "amazing", "helpful", "productive")
+    negative = ("bad", "terrible", "boring", "confusing", "hard", "difficult", "hate",
+                "hated", "lost", "didn't understand", "did not understand", "tough",
+                "stressful", "awful", "worst", "waste", "dumb", "messy", "rushed")
+    tired = ("tired", "sleepy", "exhausted", "drained", "long", "heavy", "overwhelmed")
+    missed = ("missed", "absent", "didn't go", "did not go", "skipped", "not there")
+    if any(w in t for w in missed):
+        return (f"No worries about {course}. Ask a classmate for the notes and send me "
+                f"'quiz' later so I can help you catch up.")
+    if any(w in t for w in negative):
+        return (f"Sorry {course} felt rough. Let's fix the tricky parts: tell me the topic "
+                f"that confused you, or send 'quiz' for a review card. 💪")
+    if any(w in t for w in tired):
+        return (f"Phew, {course} sounds draining. Take a proper break, then we can do a "
+                f"short review later if you're up for it. ☕")
+    if any(w in t for w in positive):
+        return (f"Glad {course} went well! 🎉 Want a quick flashcard on it now, or should "
+                f"we leave it until your next study session?")
+    return (f"Thanks for the update on {course}. If anything felt unclear, tell me the topic "
+            f"and I'll help you review it.")
+
+
 def _handle_update(upd):
     print("RECEIVED UPDATE:", json.dumps(upd)[:500], flush=True)
     cq = upd.get("callback_query")
@@ -428,6 +456,40 @@ def _handle_update(upd):
     print("chat=", chat, "CHAT_ID=", CHAT_ID, "text=", text, flush=True)
     # Alarm acknowledgment.
     d = _load()
+    # Class check-in: reply to "are you on your way?" / "how was class?".
+    cp = d.get("class_prompt")
+    if cp and text and chat == str(cp.get("chat", "")):
+        low = (text or "").lower().strip()
+        phase = cp.get("phase")
+        course = cp.get("course", "class") or "class"
+        if phase == "on_way":
+            yes = any(w in low for w in ("yes", "yeah", "yep", "on my way", "omw",
+                                         "going", "heading", "almost there", "i am",
+                                         "i'm", "sure", "ok", "okay"))
+            no = any(w in low for w in ("no", "can't", "cannot", "not going", "skip",
+                                        "miss", "won't", "late", "absent", "sick"))
+            if no:
+                reply = (f"Okay, noted — you're missing {course} today. Ask a classmate "
+                         f"for the notes and I'll help you review the topic later.")
+            elif yes:
+                reply = (f"Great! 🎓 Have a good {course} class. "
+                         f"I'll check in when it ends.")
+            else:
+                reply = f"Got it. Head to {course} — I'll ask how it went when class ends."
+            with _lock:
+                dd = _load()
+                dd["class_prompt"] = None
+                _save(dd)
+            _send(chat, reply)
+            return
+        if phase == "how_was":
+            reply = _class_reply(course, text)
+            with _lock:
+                dd = _load()
+                dd["class_prompt"] = None
+                _save(dd)
+            _send(chat, reply)
+            return
     alarm = d.get("study_alarm")
     if alarm and alarm.get("active") and chat == str(alarm.get("chat", "")):
         low = (text or "").lower().strip()
@@ -677,6 +739,58 @@ def _send_daily_plan(data, now):
         _send(effective, "\n".join(lines))
 
 
+def _check_classes(data, now):
+    """Class check-in flow. Classes never lock the PC.
+
+    At class start: ask "are you on your way?".
+    At class end: ask "how was class?".
+    """
+    class_prompted = set(data.get("class_prompted", []) or [])
+    class_ended = set(data.get("class_ended", []) or [])
+    chat = _effective_chat_id() or CHAT_ID
+    if not chat:
+        return
+    for s in (data.get("agenda", []) or []):
+        if s.get("kind") != "class":
+            continue
+        try:
+            st = datetime.fromisoformat(s["start"])
+            en = datetime.fromisoformat(s["end"])
+        except (ValueError, TypeError, KeyError):
+            continue
+        course = s.get("course", "") or "class"
+        ckey = s.get("start", "") + "|" + course
+        if 0 <= (now - st).total_seconds() <= 90 and ckey not in class_prompted:
+            with _lock:
+                dd = _load()
+                dd.setdefault("class_prompted", [])
+                if ckey not in dd["class_prompted"]:
+                    dd["class_prompted"].append(ckey)
+                    dd["class_prompted"] = dd["class_prompted"][-200:]
+                    dd["class_prompt"] = {
+                        "phase": "on_way", "course": course, "key": ckey,
+                        "chat": chat, "start": s["start"], "end": s["end"],
+                    }
+                    _save(dd)
+                    _send(chat, f"🎓 You have {course} starting now "
+                                f"({st:%H:%M}-{en:%H:%M}). Are you on your way to class?")
+            class_prompted.add(ckey)
+        if 0 <= (now - en).total_seconds() <= 120 and ckey not in class_ended:
+            with _lock:
+                dd = _load()
+                dd.setdefault("class_ended", [])
+                if ckey not in dd["class_ended"]:
+                    dd["class_ended"].append(ckey)
+                    dd["class_ended"] = dd["class_ended"][-200:]
+                    dd["class_prompt"] = {
+                        "phase": "how_was", "course": course, "key": ckey,
+                        "chat": chat, "start": s["start"], "end": s["end"],
+                    }
+                    _save(dd)
+                    _send(chat, f"📚 Your {course} class just ended. How was it?")
+            class_ended.add(ckey)
+
+
 def _reminder_loop():
     """Background thread: send Telegram reminders even when laptop is off."""
     sent = set()
@@ -698,6 +812,9 @@ def _reminder_loop():
                         dd["last_daily_plan"] = today_str
                         _save(dd)
                         _send_daily_plan(dd, now)
+            # Class check-in: classes do NOT lock the PC. At start ask if they're on
+            # their way; when the class ends ask how it went.
+            _check_classes(d, now)
             # Study alarm: when a scheduled session starts, keep pinging until acknowledged.
             agenda = d.get("agenda", []) or []
             alarm = d.get("study_alarm")
@@ -719,6 +836,9 @@ def _reminder_loop():
             else:
                 # Check if any session is starting now (within 1 min) and not acknowledged.
                 for s in agenda:
+                    # Actual classes never lock the PC and use the class check-in flow below.
+                    if s.get("kind") == "class":
+                        continue
                     try:
                         st = datetime.fromisoformat(s["start"])
                     except (ValueError, TypeError):
@@ -791,9 +911,9 @@ def _reminder_loop():
                     _save(dd)
                 course = s.get("course", "")
                 kind = s.get("kind", "study")
-                tail = "" if kind == "class" else " Save your work - study time."
+                tail = (" Head to class - your PC stays unlocked." if kind == "class"
+                        else " Save your work - study time.")
                 msg = f"{kind.title()}: {course} starts in about {lead} minute(s) ({st:%H:%M}).{tail}"
-                _send(CHAT_ID, msg) if CHAT_ID else None
                 effective = _effective_chat_id()
                 if effective:
                     _send(effective, msg)
@@ -812,4 +932,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-PY

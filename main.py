@@ -29,7 +29,8 @@ def _load():
                 "mutations": [], "mutation_seq": 0, "settings": {}, "chat_id": "",
                 "flashcards": [], "quiz": {}, "context": {},
                 "study_timer": None, "study_sessions": [],
-                "study_alarm": None, "alarm_acknowledged": []}
+                "study_alarm": None, "alarm_acknowledged": [],
+                "guardian_status": {}}
 
 
 def _save(data):
@@ -72,6 +73,27 @@ def _answer(text, data):
     stats = data.get("stats", {})
     now = datetime.now()
     q = (text or "").lower().strip()
+    gs = data.get("guardian_status", {}) or {}
+    if any(w in q for w in ("what am i doing", "what's happening", "whats happening",
+                            "currently studying", "current session", "am i studying",
+                            "status", "what are you doing")):
+        if gs.get("studying"):
+            course = gs.get("course") or "a course"
+            end = gs.get("session_end")
+            if end:
+                try:
+                    en = datetime.fromisoformat(end)
+                    mins = int((en - datetime.now()).total_seconds() / 60)
+                    if mins < 0:
+                        mins = 0
+                    return f"📖 You're currently studying {course}. {mins} minute(s) left (until {en:%H:%M})."
+                except (ValueError, TypeError):
+                    pass
+            return f"📖 You're currently studying {course}."
+        mode = gs.get("mode", "idle")
+        if mode == "idle":
+            return "You're not studying right now. Send 'what do I have today?' for your plan."
+        return f"Guardian mode: {mode}."
     if not q or q in ("start", "help", "menu", "hi", "hello", "hey", "commands"):
         # Personalized briefing.
         s = stats or {}
@@ -596,6 +618,16 @@ class Handler(BaseHTTPRequestHandler):
                 for m in d.get("mutations", []):
                     if m.get("id") in ids:
                         m["applied"] = True
+                _save(d)
+            _respond(self, 200, {"ok": True})
+        elif parsed.path == "/guardian_status":
+            if not _auth(self.headers):
+                _respond(self, 401, {"error": "bad secret"})
+                return
+            body = _read_body(self)
+            with _lock:
+                d = _load()
+                d["guardian_status"] = body.get("status", {})
                 _save(d)
             _respond(self, 200, {"ok": True})
         elif parsed.path.startswith("/telegram/"):

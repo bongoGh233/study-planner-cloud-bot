@@ -28,7 +28,8 @@ def _load():
         return {"courses": [], "agenda": [], "stats": {}, "updated_at": None,
                 "mutations": [], "mutation_seq": 0, "settings": {}, "chat_id": "",
                 "flashcards": [], "quiz": {}, "context": {},
-                "study_timer": None, "study_sessions": []}
+                "study_timer": None, "study_sessions": [],
+                "study_alarm": None, "alarm_acknowledged": []}
 
 
 def _save(data):
@@ -403,6 +404,21 @@ def _handle_update(upd):
     else:
         text = msg.get("text")
     print("chat=", chat, "CHAT_ID=", CHAT_ID, "text=", text, flush=True)
+    # Alarm acknowledgment.
+    d = _load()
+    alarm = d.get("study_alarm")
+    if alarm and alarm.get("active") and chat == str(alarm.get("chat", "")):
+        low = (text or "").lower().strip()
+        if any(w in low for w in ("started", "i have started", "i am learning", "learning", "i started", "studying now", "yes", "ok", "okay")):
+            with _lock:
+                dd = _load()
+                dd["study_alarm"] = None
+                dd.setdefault("alarm_acknowledged", [])
+                dd["alarm_acknowledged"].append(alarm.get("session_key"))
+                dd["alarm_acknowledged"] = dd["alarm_acknowledged"][-50:]
+                _save(dd)
+            _send(chat, "Great, study well! 📚")
+            return
     if not text:
         print("ignored (no text)", flush=True)
         return
@@ -603,6 +619,52 @@ def _reminder_loop():
     while True:
         try:
             d = _load()
+            # Study alarm: when a scheduled session starts, keep pinging until acknowledged.
+            now = datetime.now()
+            agenda = d.get("agenda", []) or []
+            alarm = d.get("study_alarm")
+            acked = set(d.get("alarm_acknowledged", []) or [])
+            # If an alarm is active, keep pinging every minute.
+            if alarm and alarm.get("active"):
+                try:
+                    last_ping = datetime.fromisoformat(alarm.get("last_ping", alarm["start"]))
+                except (ValueError, TypeError):
+                    last_ping = now
+                if (now - last_ping).total_seconds() >= 60:
+                    _send(alarm["chat"], f"⏰ Time to study! Start learning {alarm.get('course', '')}. "
+                                         f"Reply 'I have started' or 'I am learning' to stop.")
+                    with _lock:
+                        dd = _load()
+                        if dd.get("study_alarm"):
+                            dd["study_alarm"]["last_ping"] = now.isoformat()
+                            _save(dd)
+            else:
+                # Check if any session is starting now (within 1 min) and not acknowledged.
+                for s in agenda:
+                    try:
+                        st = datetime.fromisoformat(s["start"])
+                    except (ValueError, TypeError):
+                        continue
+                    if 0 <= (now - st).total_seconds() <= 90:
+                        key = s.get("start", "") + "|" + s.get("course", "")
+                        if key in acked:
+                            continue
+                        # activate alarm
+                        with _lock:
+                            dd = _load()
+                            dd["study_alarm"] = {
+                                "active": True,
+                                "chat": _effective_chat_id() or CHAT_ID,
+                                "course": s.get("course", ""),
+                                "session_key": key,
+                                "start": now.isoformat(),
+                                "last_ping": (now - timedelta(seconds=61)).isoformat(),
+                            }
+                            _save(dd)
+                        _send(_effective_chat_id() or CHAT_ID,
+                              f"⏰ Time to study! Start learning {s.get('course', '')}. "
+                              f"Reply 'I have started' or 'I am learning' to stop.")
+                        break
             # Study timer check-ins.
             timer = d.get("study_timer")
             if timer and timer.get("chat"):

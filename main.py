@@ -645,14 +645,60 @@ class Handler(BaseHTTPRequestHandler):
         print("HTTP:", *args, flush=True)
 
 
+def _send_daily_plan(data, now):
+    agenda = data.get("agenda", []) or []
+    stats = data.get("stats", {}) or {}
+    today = now.date()
+    items = sorted((r for r in agenda if datetime.fromisoformat(r["start"]).date() == today), key=lambda r: r["start"])
+    lines = [f"Good morning! ☀️ Here's your plan for {today:%A %d %b}:"]
+    if not items:
+        lines.append("Nothing scheduled today. Enjoy your rest!")
+    else:
+        for r in items:
+            st = datetime.fromisoformat(r["start"]); en = datetime.fromisoformat(r["end"])
+            lines.append(f"  {st:%H:%M}-{en:%H:%M}  {r.get('kind', 'study').title()}: {r.get('course', '')}")
+    # Exams
+    exams = [c for c in (stats.get("per_course") or []) if c.get("days_to_exam") is not None and 0 <= c.get("days_to_exam", -1) <= 14]
+    if exams:
+        lines.append("\nExams coming up:")
+        for c in sorted(exams, key=lambda c: c["days_to_exam"]):
+            lines.append(f"  {c['name']}: in {c['days_to_exam']} day(s)")
+    # Streak
+    lines.append(f"\nStreak: {stats.get('streak', 0)} day(s) | This week: {stats.get('week_hours', 0):.1f} h studied")
+    # Suggestion
+    low = [c for c in (stats.get("per_course") or []) if c.get("avg_rating") is not None]
+    low.sort(key=lambda c: c["avg_rating"])
+    if low and low[0]["avg_rating"] <= 2.5:
+        lines.append(f"💡 Focus today: {low[0]['name']} (needs more attention)")
+    elif exams:
+        lines.append(f"💡 Focus today: {sorted(exams, key=lambda c: c['days_to_exam'])[0]['name']} (exam soon)")
+    effective = _effective_chat_id()
+    if effective:
+        _send(effective, "\n".join(lines))
+
+
 def _reminder_loop():
     """Background thread: send Telegram reminders even when laptop is off."""
     sent = set()
+    last_daily_plan = None
     while True:
         try:
             d = _load()
-            # Study alarm: when a scheduled session starts, keep pinging until acknowledged.
             now = datetime.now()
+            # Smart daily plan: send a full personalized day plan each morning.
+            plan_hour = int((d.get("settings") or {}).get("daily_plan_hour", 7))
+            today_str = now.date().isoformat()
+            if now.hour == plan_hour and last_daily_plan != today_str:
+                last_daily_plan = today_str
+                # also persist
+                with _lock:
+                    dd = _load()
+                    dd.setdefault("last_daily_plan", None)
+                    if dd.get("last_daily_plan") != today_str:
+                        dd["last_daily_plan"] = today_str
+                        _save(dd)
+                        _send_daily_plan(dd, now)
+            # Study alarm: when a scheduled session starts, keep pinging until acknowledged.
             agenda = d.get("agenda", []) or []
             alarm = d.get("study_alarm")
             acked = set(d.get("alarm_acknowledged", []) or [])

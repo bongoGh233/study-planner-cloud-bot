@@ -122,6 +122,25 @@ def _answer(text, data):
             d = c["days_to_exam"]
             lines.append(f"{c['name']}: " + ("TODAY" if d == 0 else f"in {d} day(s)"))
         return "\n".join(lines)
+    # Countdown queries: "how many minutes until I start", "how long until next session", etc.
+    if any(w in q for w in ("how many min", "how long", "how soon", "when do i start",
+                            "minutes left", "time to", "countdown", "until i start",
+                            "until i learn", "until study")):
+        # find next upcoming session
+        upcoming = sorted((r for r in agenda if datetime.fromisoformat(r["start"]) > now), key=lambda r: r["start"])
+        if not upcoming:
+            return "No upcoming sessions in your plan."
+        r = upcoming[0]
+        st = datetime.fromisoformat(r["start"]); en = datetime.fromisoformat(r["end"])
+        mins = int((st - now).total_seconds() / 60)
+        if mins < 1:
+            mins = 1
+        hours, rem = divmod(mins, 60)
+        if hours:
+            return (f"Next: {r.get('course', '')} ({r.get('kind', 'study')}) at {st:%H:%M}. "
+                    f"That's {hours} h {rem} min ({mins} minutes) from now.")
+        return (f"Next: {r.get('course', '')} ({r.get('kind', 'study')}) at {st:%H:%M}. "
+                f"That's {mins} minutes from now.")
     if "tomorrow" in q:
         day = now.date() + timedelta(days=1)
     elif "today" in q or "tonight" in q:

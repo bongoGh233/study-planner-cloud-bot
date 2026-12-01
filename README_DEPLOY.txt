@@ -1,28 +1,76 @@
-CLOUD BOT - deploy so Telegram answers even when your laptop is off
-=================================================================
+N.S.P. CLOUD - deploy once, serve every planner
+================================================
 
-No pip install needed - pure Python standard library.
+This folder is the ONE shared service. You (the owner) deploy it once.
+Everyone else only creates a Telegram bot and pastes its token into N.S.P.
 
-1. Create a free account on https://render.com (or Fly.io / any host).
-2. Create a new Web Service from the cloud_bot folder.
-   Build command: (none needed)
-   Start command:  python main.py
-3. Add environment variables in the host dashboard:
-     BOT_TOKEN     = your Telegram bot token
-     CHAT_ID       = your Telegram chat id
-     SHARED_SECRET = a long random password (same one you will paste in the planner)
-     WEBHOOK_URL   = https://<your-service>.onrender.com
-   Optional:
-     DATA_FILE     = /data/study.json  (mount a persistent disk at /data so data survives redeploys)
-     PORT          = (Render sets this automatically)
-4. Deploy. Then open https://<your-service>.onrender.com/set_webhook in a browser.
-   You should see {"ok": true, ...}.
-5. In the Study Planner (tab 6), tick "Enable cloud sync", paste the URL and the same
-   Shared secret, press Save, then "Sync now".
-6. Test: send "help" to your bot on Telegram. It should answer even with the laptop off.
+--------------------------------------------------------------------------
+Deploy on Render (recommended, free tier is fine to start)
+--------------------------------------------------------------------------
+1. Put this folder in its own GitHub repository (the folder is self-contained:
+   main.py, requirements.txt, Procfile, render.yaml).
+2. In Render: New > Blueprint > pick that repository.
+   Render reads render.yaml and creates:
+     - the web service "nsp-cloud"
+     - a PostgreSQL database "nsp-cloud-db"
+3. Wait for the first deploy to finish. Open
+     https://<your-service>.onrender.com/health
+   You should see:
+     {"status": "ok", "version": "nsp-cloud-2.0", "workspaces": 0}
+4. Copy the service URL (for example https://nsp-cloud.onrender.com).
 
-Notes:
-- Mutating commands sent while the laptop is off are queued on the cloud and applied
-  to your plan when the laptop next syncs (within ~5 minutes, or press Sync now).
-- For persistent data across redeploys, mount a disk and set DATA_FILE. On Render free
-  tier without a disk, data resets on redeploy but syncs back from the laptop.
+Optional environment variables (Render dashboard > Environment):
+  NSP_SECRET     long random text. Encrypts bot tokens at rest. render.yaml
+                 generates one for you. Keep it stable after the first deploy.
+  MAX_TENANTS    how many planners may connect (default 250).
+  PUBLIC_URL     only if Render's automatic URL is not the one users reach.
+  BOT_TOKEN / CHAT_ID / SHARED_SECRET   legacy single-user mode; not needed.
+
+--------------------------------------------------------------------------
+Point the app at your service
+--------------------------------------------------------------------------
+Open brand.py and set:
+    CLOUD_SERVICE_URL = "https://<your-service>.onrender.com"
+Then rebuild NSP.exe / NSPSetup.exe (build_windows.bat). Every installed copy
+now connects with zero server setup. Users never see Render.
+
+Until you set it, users can still connect by filling cloud_url in config.json,
+but the normal app has no field for it - set the constant.
+
+--------------------------------------------------------------------------
+What each user does (about one minute)
+--------------------------------------------------------------------------
+1. Telegram > @BotFather > /newbot > copy the token.
+2. N.S.P. > Settings > 24/7 cloud > Connect 24/7 > paste token.
+3. Open the new bot in Telegram and press Start.
+The app registers the bot, claims the chat, sets the webhook, pushes the plan
+and turns on 24/7 reminders. Their workspace is private: tenant id + API key,
+and each bot has its own unguessable webhook path.
+
+--------------------------------------------------------------------------
+Free tier notes
+--------------------------------------------------------------------------
+- Render free web services sleep after ~15 minutes idle. The first Telegram
+  message after sleep can take ~30-50 seconds. A free uptime pinger such as
+  cron-job.org hitting /health every 10 minutes keeps it awake.
+- The free PostgreSQL database is fine for a small group. For long-term use,
+  move to the cheapest paid database so it does not expire.
+- Data is per workspace. A redeploy does not erase it when PostgreSQL is used.
+  If you deliberately run without DATABASE_URL, data lives in nsp_cloud.db and
+  is lost on hosts with an ephemeral filesystem.
+
+--------------------------------------------------------------------------
+Endpoints (for reference / debugging)
+--------------------------------------------------------------------------
+GET  /health                     service status + workspace count
+GET  /                           small branded status page
+POST /api/register               {bot_token} -> tenant_id + api_key
+POST /api/claim                  header X-Tenant + X-Api-Key -> find chat, set webhook
+POST /api/status                 workspace status
+POST /api/sync                   push courses/agenda/stats/settings
+POST /api/ack                    acknowledge applied phone actions
+POST /api/guardian_status        live study state
+POST /api/unregister             delete this workspace and its data
+POST /tg/<tenant>/<secret>       Telegram webhook (set automatically)
+
+Copyright (c) 2026 Nathan. All rights reserved.

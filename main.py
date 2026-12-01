@@ -102,6 +102,12 @@ class Store:
 
     def __init__(self):
         self.pg = False
+        self.db_path = DB_PATH
+        try:
+            folder = os.path.dirname(os.path.abspath(self.db_path))
+            os.makedirs(folder, exist_ok=True)
+        except OSError:
+            self.db_path = os.path.join(tempfile.gettempdir(), "nsp_cloud.db")
         if DATABASE_URL:
             try:
                 import psycopg
@@ -117,7 +123,7 @@ class Store:
         if self.pg:
             return self._psycopg.connect(DATABASE_URL, row_factory=self._dict_row,
                                          autocommit=True)
-        con = sqlite3.connect(DB_PATH, timeout=30)
+        con = sqlite3.connect(self.db_path, timeout=30)
         con.row_factory = sqlite3.Row
         return con
 

@@ -73,4 +73,12 @@ POST /api/guardian_status        live study state
 POST /api/unregister             delete this workspace and its data
 POST /tg/<tenant>/<secret>       Telegram webhook (set automatically)
 
+Old app versions (before the multi-tenant release) keep working:
+  /sync, /ack, /guardian_status  authenticate with X-Shared-Secret and map to
+                                 the legacy single-user workspace
+  /telegram/<secret>             the old webhook path
+  /set_webhook, /delete_webhook  compatibility helpers
+On first start the service imports the old study_data.json (DATA_FILE) into
+that legacy workspace, so an existing deployment keeps its plan.
+
 Copyright (c) 2026 Nathan. All rights reserved.

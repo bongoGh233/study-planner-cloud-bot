@@ -45,7 +45,8 @@ OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 _default_db_dir = os.path.dirname(os.path.abspath(DATA_FILE)) or os.getcwd()
 DB_PATH = os.environ.get("DB_PATH", os.path.join(_default_db_dir, "nsp_cloud.db"))
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
-NSP_SECRET = os.environ.get("NSP_SECRET", "")
+NSP_SECRET = (os.environ.get("NSP_SECRET", "")
+              or os.environ.get("SHARED_SECRET", ""))
 MAX_TENANTS = int(os.environ.get("MAX_TENANTS", "250"))
 
 _lock = threading.RLock()
@@ -953,6 +954,17 @@ def _register_tenant(token, base):
     if not re.fullmatch(r"\d{5,}:[A-Za-z0-9_-]{20,}", token):
         return 400, {"error": "That does not look like a Telegram bot token. Copy it again "
                               "from BotFather."}
+    existing = STORE.by_token(token)
+    if existing:
+        if existing.get("chat_id"):
+            _set_webhook(existing, base)
+            return 200, {"status": "ready", "tenant_id": existing["id"],
+                         "api_key": existing["api_key"], "bot_username": existing.get("bot_username", ""),
+                         "chat_id": existing["chat_id"], "service_url": base}
+        _tg(token, "deleteWebhook")
+        return 200, {"status": "need_chat", "tenant_id": existing["id"],
+                     "api_key": existing["api_key"], "bot_username": existing.get("bot_username", ""),
+                     "service_url": base}
     if STORE.count() >= MAX_TENANTS:
         return 503, {"error": "N.S.P. Cloud is full right now. Try again later."}
     info = _tg(token, "getMe")
@@ -960,17 +972,6 @@ def _register_tenant(token, base):
         desc = info.get("description") or info.get("error") or "Telegram rejected the token"
         return 400, {"error": f"Telegram says: {desc}"}
     username = (info.get("result") or {}).get("username", "")
-    existing = STORE.by_token(token)
-    if existing:
-        if existing.get("chat_id"):
-            _set_webhook(existing, base)
-            return 200, {"status": "ready", "tenant_id": existing["id"],
-                         "api_key": existing["api_key"], "bot_username": username,
-                         "chat_id": existing["chat_id"], "service_url": base}
-        _tg(token, "deleteWebhook")
-        return 200, {"status": "need_chat", "tenant_id": existing["id"],
-                     "api_key": existing["api_key"], "bot_username": username,
-                     "service_url": base}
 
     _tg(token, "deleteWebhook")                 # getUpdates will not work with a webhook set
     tid = secrets.token_urlsafe(12)
@@ -1091,7 +1092,8 @@ class Handler(BaseHTTPRequestHandler):
                 _respond_html(self, 200, _landing_html())
             else:
                 _respond(self, 200, {"status": "ok", "version": APP_VERSION,
-                                     "workspaces": STORE.count()})
+                                     "workspaces": STORE.count(),
+                                     "storage": "postgres" if STORE.pg else "sqlite"})
         elif parsed.path.startswith("/tg/"):
             _respond(self, 405, {"error": "webhook is POST only"})
         elif parsed.path == "/favicon.ico":

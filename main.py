@@ -22,7 +22,7 @@ import urllib.request
 import urllib.parse
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-CHAT_ID = str(os.environ.get("CHAT_ID", ""))
+CHAT_ID = str(os.environ.get("CHAT_ID", "")).strip()
 SHARED_SECRET = os.environ.get("SHARED_SECRET", "")
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").rstrip("/")
 DATA_FILE = os.environ.get("DATA_FILE", "study_data.json")
@@ -118,14 +118,36 @@ def _send(chat_id, text):
     _telegram_call("sendMessage", {"chat_id": chat_id, "text": text[:4000]})
 
 
+def _effective_chat_id():
+    # Prefer env var; fall back to persisted value from data file.
+    if CHAT_ID:
+        return CHAT_ID
+    d = _load()
+    return str(d.get("chat_id", "") or "")
+
+
 def _handle_update(upd):
     print("RECEIVED UPDATE:", json.dumps(upd)[:500], flush=True)
     msg = upd.get("message") or upd.get("channel_post") or {}
     text = msg.get("text")
     chat = str((msg.get("chat") or {}).get("id", ""))
     print("chat=", chat, "CHAT_ID=", CHAT_ID, "text=", text, flush=True)
-    if not text or chat != CHAT_ID:
-        print("ignored (chat mismatch or no text)", flush=True)
+    if not text:
+        print("ignored (no text)", flush=True)
+        return
+    effective = _effective_chat_id()
+    if not effective:
+        # Auto-configure on first message and persist it.
+        with _lock:
+            d = _load()
+            d["chat_id"] = chat
+            _save(d)
+        effective = chat
+        print("auto-configured chat_id=", chat, flush=True)
+    if chat != effective:
+        _send(chat, f"This chat isn't authorized. Your chat ID is {chat}. "
+                    f"Set CHAT_ID={chat} in Render, or send a message from the authorized chat.")
+        print("ignored (chat mismatch)", flush=True)
         return
     data = _load()
     low = text.lower()

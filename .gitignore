@@ -1,2 +1,5 @@
+nsp_cloud.db
+nsp_cloud.db-*
 __pycache__/
 *.pyc
+.env

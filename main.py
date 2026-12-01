@@ -27,7 +27,8 @@ def _load():
     except (OSError, ValueError):
         return {"courses": [], "agenda": [], "stats": {}, "updated_at": None,
                 "mutations": [], "mutation_seq": 0, "settings": {}, "chat_id": "",
-                "flashcards": [], "quiz": {}, "context": {}}
+                "flashcards": [], "quiz": {}, "context": {},
+                "study_timer": None, "study_sessions": []}
 
 
 def _save(data):
@@ -418,9 +419,60 @@ def _handle_update(upd):
                     f"Set CHAT_ID={chat} in Render.")
         print("ignored (chat mismatch)", flush=True)
         return
+    # Study timer / alarm handling.
+    low = text.lower().strip()
+    if low.startswith(("start learn", "start study", "start timer", "learn ", "study ")):
+        topic = text.split(" ", 2)[-1].strip() if " " in text else "general"
+        # remove leading command words
+        for prefix in ("start learn ", "start study ", "start timer ", "learn ", "study "):
+            if low.startswith(prefix):
+                topic = text[len(prefix):].strip() or "general"
+                break
+        with _lock:
+            d = _load()
+            d["study_timer"] = {"chat": chat, "topic": topic,
+                                "start": datetime.now().isoformat(),
+                                "last_checkin": datetime.now().isoformat()}
+            _save(d)
+        _send(chat, f"⏱ Started studying: {topic}\nI'll check in every 10 minutes. "
+                    f"Reply 'done' or 'stop' when you finish.")
+        return
+    d = _load()
+    timer = d.get("study_timer")
+    if timer and timer.get("chat") == chat and low in ("done", "stop", "finished", "end", "complete"):
+        try:
+            start = datetime.fromisoformat(timer["start"])
+            mins = int((datetime.now() - start).total_seconds() / 60)
+        except (ValueError, TypeError):
+            mins = 0
+        topic = timer.get("topic", "general")
+        with _lock:
+            dd = _load()
+            dd["study_timer"] = None
+            dd.setdefault("study_sessions", [])
+            dd["study_sessions"].append({"topic": topic, "minutes": mins,
+                                         "date": datetime.now().isoformat()})
+            dd["study_sessions"] = dd["study_sessions"][-100:]
+            _save(dd)
+        _queue_mutation({"type": "log_study_time",
+                         "payload": {"topic": topic, "minutes": mins}})
+        _send(chat, f"✅ Stopped. You studied {topic} for {mins} minute(s). "
+                    f"Great work! Logged to your plan.")
+        return
+    if timer and timer.get("chat") == chat and low in ("status", "time", "how long"):
+        try:
+            start = datetime.fromisoformat(timer["start"])
+            mins = int((datetime.now() - start).total_seconds() / 60)
+        except (ValueError, TypeError):
+            mins = 0
+        _send(chat, f"⏱ Still studying {timer.get('topic', '')} — {mins} min so far. "
+                    f"Reply 'done' when finished.")
+        return
+
     if _quiz_in_progress(chat) and text.strip().lower() not in ("quiz", "flashcard", "card", "help"):
         _handle_quiz_answer(chat, text)
         return
+    data = _load()
     data = _load()
     # Context memory: resolve "it/that/this" follow-ups.
     ctx = data.get("context", {}) or {}
@@ -551,6 +603,22 @@ def _reminder_loop():
     while True:
         try:
             d = _load()
+            # Study timer check-ins.
+            timer = d.get("study_timer")
+            if timer and timer.get("chat"):
+                try:
+                    last = datetime.fromisoformat(timer.get("last_checkin", timer["start"]))
+                except (ValueError, TypeError):
+                    last = datetime.now()
+                if (datetime.now() - last).total_seconds() >= 600:
+                    mins = int((datetime.now() - datetime.fromisoformat(timer["start"])).total_seconds() / 60)
+                    _send(timer["chat"], f"⏱ Still studying {timer.get('topic', '')}? "
+                                         f"({mins} min so far). Reply 'done' when finished.")
+                    with _lock:
+                        dd = _load()
+                        if dd.get("study_timer"):
+                            dd["study_timer"]["last_checkin"] = datetime.now().isoformat()
+                            _save(dd)
             agenda = d.get("agenda", []) or []
             now = datetime.now()
             leads = [15, 5, 1]

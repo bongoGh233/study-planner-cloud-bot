@@ -643,7 +643,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/":
             d = _load()
-            _respond(self, 200, {"status": "ok", "updated_at": d.get("updated_at")})
+            _respond(self, 200, {"status": "ok", "version": "class-checkin-1",
+                                 "updated_at": d.get("updated_at")})
         elif parsed.path == "/set_webhook":
             if not WEBHOOK_URL or not SHARED_SECRET:
                 _respond(self, 400, {"error": "WEBHOOK_URL and SHARED_SECRET must be set"})

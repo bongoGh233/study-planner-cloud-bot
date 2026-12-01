@@ -71,9 +71,40 @@ def _answer(text, data):
     now = datetime.now()
     q = (text or "").lower().strip()
     if not q or q in ("start", "help", "menu", "hi", "hello", "hey", "commands"):
-        return ("I can answer: today/tomorrow/Wednesday schedule, next class/study, "
-                "how many minutes left, this week, exams, progress, quiz. "
-                "Add a course name to narrow down.")
+        # Personalized briefing.
+        s = stats or {}
+        nxt = None
+        for r in sorted(agenda, key=lambda r: r["start"]):
+            st = datetime.fromisoformat(r["start"])
+            if st > now:
+                nxt = r
+                break
+        lines = [f"Hi! 👋 Here's your status:"]
+        lines.append(f"Streak: {s.get('streak', 0)} day(s) (best {s.get('best_streak', 0)})")
+        lines.append(f"This week: {s.get('week_hours', 0):.1f} h studied, {s.get('done_week', 0)} sessions done.")
+        if nxt:
+            st = datetime.fromisoformat(nxt["start"]); en = datetime.fromisoformat(nxt["end"])
+            lines.append(f"Next up: {nxt.get('course', '')} {st:%a %H:%M}-{en:%H:%M}")
+        exams = [c for c in (s.get("per_course") or []) if c.get("days_to_exam") is not None and c.get("days_to_exam", -1) >= 0]
+        if exams:
+            ne = sorted(exams, key=lambda c: c["days_to_exam"])[0]
+            lines.append(f"Next exam: {ne['name']} in {ne['days_to_exam']} day(s)")
+        # Burnout check.
+        # (approximate: if week_hours > 40, suggest rest)
+        if (s.get("week_hours", 0) or 0) > 40:
+            lines.append("\n⚠️ You've studied a lot this week. Consider a lighter day or a rest.")
+        # Proactive next-day focus.
+        if exams and sorted(exams, key=lambda c: c["days_to_exam"])[0]["days_to_exam"] <= 7:
+            lines.append(f"💡 Focus suggestion: prioritize {sorted(exams, key=lambda c: c['days_to_exam'])[0]['name']} (exam soon).")
+        low = [c for c in (s.get("per_course") or []) if c.get("avg_rating") is not None]
+        low.sort(key=lambda c: c["avg_rating"])
+        if low and low[0]["avg_rating"] <= 2.5:
+            lines.append(f"💡 {low[0]['name']} needs more attention (avg rating {low[0]['avg_rating']:.1f}).")
+        skipped = s.get("skipped_week", 0)
+        if skipped and skipped >= 2:
+            lines.append(f"\n💡 You skipped {skipped} sessions. Reply 'reschedule skipped' to recover them.")
+        lines.append("\nAsk me anything, or send 'quiz' for a flashcard.")
+        return "\n".join(lines)
     if "thank" in q:
         return "You're welcome! Keep going."
     if any(w in q for w in ("streak", "progress", "how am i doing", "hours studied")):
@@ -123,6 +154,15 @@ def _answer(text, data):
         base += f"\n\n💡 You skipped {skipped} session(s) this week. Reply 'reschedule skipped' to move them."
     if missed and missed >= 2:
         base += f"\n\n⚠️ {missed} session(s) were missed. Reply 'reschedule skipped' to recover them."
+    # Proactive next-day suggestion for today's view.
+    if day == now.date():
+        tomorrow = now.date() + timedelta(days=1)
+        tm_items = sorted((r for r in agenda
+                           if datetime.fromisoformat(r["start"]).date() == tomorrow), key=lambda r: r["start"])
+        if tm_items:
+            first = tm_items[0]
+            fst = datetime.fromisoformat(first["start"])
+            base += f"\n\n📅 Tomorrow starts with {first.get('course', '')} at {fst:%H:%M}."
     return base
 
 

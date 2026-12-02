@@ -255,6 +255,13 @@ def _ensure_legacy_tenant():
         merged.update(data)
         STORE.save_data("legacy", merged)
         print(f"imported legacy plan from {DATA_FILE}", flush=True)
+    tenant = STORE.get("legacy")
+    if tenant and tenant.get("chat_id") and PUBLIC_URL:
+        try:
+            res = _set_webhook(tenant, PUBLIC_URL)
+            print("legacy webhook:", res.get("ok"), res.get("description", ""), flush=True)
+        except Exception as ex:
+            print("legacy webhook setup failed:", ex, flush=True)
     print("legacy single-user workspace ready", flush=True)
 
 

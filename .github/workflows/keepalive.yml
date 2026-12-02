@@ -1,0 +1,21 @@
+name: keepalive
+
+# Render's free web service sleeps after ~15 minutes without traffic, which
+# makes the first Telegram message take up to a minute (or look broken).
+# This ping keeps it awake. It is free for public repositories and needs no
+# secrets or Render login.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping N.S.P. Cloud
+        run: curl -fsS --max-time 75 https://study-planner-cloud-bot.onrender.com/health || true

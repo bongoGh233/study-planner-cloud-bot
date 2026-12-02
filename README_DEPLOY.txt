@@ -68,13 +68,23 @@ and each bot has its own unguessable webhook path.
 Free tier notes
 --------------------------------------------------------------------------
 - Render free web services sleep after ~15 minutes idle. The first Telegram
-  message after sleep can take ~30-50 seconds. A free uptime pinger such as
-  cron-job.org hitting /health every 10 minutes keeps it awake.
+  message after sleep can take ~30-50 seconds. The repository includes
+  .github/workflows/keepalive.yml, which pings /health every 10 minutes so the
+  service stays awake. If GitHub disables scheduled workflows after a long
+  period without repo activity, open the Actions tab and enable it again.
 - The free PostgreSQL database is fine for a small group. For long-term use,
   move to the cheapest paid database so it does not expire.
 - Data is per workspace. A redeploy does not erase it when PostgreSQL is used.
   If you deliberately run without DATABASE_URL, data lives in nsp_cloud.db and
   is lost on hosts with an ephemeral filesystem.
+
+Webhook self-repair
+--------------------------------------------------------------------------
+Each authenticated sync/status call re-checks the bot's Telegram webhook at
+most every 10 minutes and silently repairs it. This is what keeps the bot
+answering with the laptop off even if the webhook was cleared. Pressing
+"Check now" in the app also triggers it. /api/status returns webhook_ok, so a
+refused webhook is reported instead of pretending the setup succeeded.
 
 --------------------------------------------------------------------------
 Endpoints (for reference / debugging)

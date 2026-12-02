@@ -255,13 +255,6 @@ def _ensure_legacy_tenant():
         merged.update(data)
         STORE.save_data("legacy", merged)
         print(f"imported legacy plan from {DATA_FILE}", flush=True)
-    tenant = STORE.get("legacy")
-    if tenant and tenant.get("chat_id") and PUBLIC_URL:
-        try:
-            res = _set_webhook(tenant, PUBLIC_URL)
-            print("legacy webhook:", res.get("ok"), res.get("description", ""), flush=True)
-        except Exception as ex:
-            print("legacy webhook setup failed:", ex, flush=True)
     print("legacy single-user workspace ready", flush=True)
 
 
@@ -944,6 +937,30 @@ def _set_webhook(tenant, base):
     })
 
 
+_webhook_checked = {}
+
+
+def _ensure_webhook(tenant, base, force=False):
+    """Put the bot back on the cloud webhook if something cleared it.
+
+    A stale or empty webhook is the classic 'bot only answers while the laptop
+    is on' symptom, so every authenticated sync re-checks it at most every
+    10 minutes and repairs it silently."""
+    if not base or not tenant.get("chat_id"):
+        return
+    now = time.time()
+    if not force and now - _webhook_checked.get(tenant["id"], 0) < 600:
+        return
+    _webhook_checked[tenant["id"]] = now
+    try:
+        res = _set_webhook(tenant, base)
+        if not res.get("ok"):
+            print(f"webhook repair failed for {tenant['id']}: "
+                  f"{res.get('description', '?')}", flush=True)
+    except Exception as ex:
+        print(f"webhook repair failed for {tenant['id']}: {ex}", flush=True)
+
+
 def _welcome(tenant):
     name = tenant.get("bot_username") or "your bot"
     return (f"N.S.P. 24/7 is connected to @{name}.\n\n"
@@ -972,10 +989,12 @@ def _register_tenant(token, base):
                     STORE.update(existing["id"], bot_username=username)
                     existing["bot_username"] = username
         if existing.get("chat_id"):
-            _set_webhook(existing, base)
+            hook = _set_webhook(existing, base)
             return 200, {"status": "ready", "tenant_id": existing["id"],
                          "api_key": existing["api_key"], "bot_username": username,
-                         "chat_id": existing["chat_id"], "service_url": base}
+                         "chat_id": existing["chat_id"], "service_url": base,
+                         "webhook_ok": bool(hook.get("ok")),
+                         "webhook_detail": "" if hook.get("ok") else hook.get("description", "")}
         _tg(token, "deleteWebhook")
         return 200, {"status": "need_chat", "tenant_id": existing["id"],
                      "api_key": existing["api_key"], "bot_username": username,
@@ -1000,9 +1019,11 @@ def _register_tenant(token, base):
 
 def _claim_tenant(tenant, base):
     if tenant.get("chat_id"):
-        _set_webhook(tenant, base)
+        hook = _set_webhook(tenant, base)
         return 200, {"status": "ready", "chat_id": tenant["chat_id"],
-                     "bot_username": tenant.get("bot_username", "")}
+                     "bot_username": tenant.get("bot_username", ""),
+                     "webhook_ok": bool(hook.get("ok")),
+                     "webhook_detail": "" if hook.get("ok") else hook.get("description", "")}
     _tg(tenant["token"], "deleteWebhook")
     info = _tg(tenant["token"], "getUpdates", {
         "timeout": 0, "limit": 30,
@@ -1164,6 +1185,8 @@ class Handler(BaseHTTPRequestHandler):
                 _respond(self, 401, {"error": "unknown workspace"})
                 return
             _set_tenant(tenant)
+            if path != "/api/unregister":
+                _ensure_webhook(tenant, _build_public_url(self))
             if path == "/api/status":
                 _respond(self, 200, {"ok": True, "tenant_id": tenant["id"],
                                      "bot_username": tenant.get("bot_username", ""),
@@ -1464,6 +1487,12 @@ def _reminder_loop():
 
 def main():
     port = int(os.environ.get("PORT", "8000"))
+    try:
+        legacy = _legacy_tenant()
+        if legacy:
+            _ensure_webhook(legacy, PUBLIC_URL, force=True)
+    except Exception as ex:
+        print("startup webhook check failed:", ex, flush=True)
     threading.Thread(target=_reminder_loop, daemon=True).start()
     httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print(f"N.S.P. Cloud {APP_VERSION} listening on port {port} "

@@ -7,17 +7,34 @@ Everyone else only creates a Telegram bot and pastes its token into N.S.P.
 --------------------------------------------------------------------------
 Deploy on Render (recommended, free tier is fine to start)
 --------------------------------------------------------------------------
-1. Put this folder in its own GitHub repository (the folder is self-contained:
-   main.py, requirements.txt, Procfile, render.yaml).
-2. In Render: New > Blueprint > pick that repository.
-   Render reads render.yaml and creates:
-     - the web service "nsp-cloud"
-     - a PostgreSQL database "nsp-cloud-db"
-3. Wait for the first deploy to finish. Open
-     https://<your-service>.onrender.com/health
-   You should see:
-     {"status": "ok", "version": "nsp-cloud-2.0", "workspaces": 0}
-4. Copy the service URL (for example https://nsp-cloud.onrender.com).
+Option A - the service already exists (this is the current setup)
+  The live service and its GitHub repo already exist, so you do not need to
+  create anything. Pushing to the repo redeploys it. What you MUST do once:
+    1. Render dashboard > New > Postgres > free plan, same region as the
+       web service. Wait until it is available.
+    2. Open the web service (study-planner-cloud-bot) > Environment >
+       Add Environment Variable:
+           DATABASE_URL = <the Postgres "External Connection String">
+       (Use the Internal string if Render offers one and the web service is
+        in the same region/account.)
+    3. Save and let it redeploy. Open /health and check:
+           "storage": "postgres"     -> good, workspaces survive restarts
+           "storage": "sqlite"       -> data WILL be lost on the next restart
+    4. Optional: add NSP_SECRET = a long random string. Keep it stable.
+
+Option B - start from scratch (new account or new repo)
+  1. Put this folder in its own GitHub repository (the folder is self-contained:
+     main.py, requirements.txt, Procfile, render.yaml).
+  2. In Render: New > Blueprint > pick that repository.
+     Render reads render.yaml and creates:
+       - the web service "nsp-cloud"
+       - a PostgreSQL database "nsp-cloud-db"
+  3. Wait for the first deploy to finish. Open
+       https://<your-service>.onrender.com/health
+     You should see:
+       {"status": "ok", "version": "nsp-cloud-2.0", "workspaces": 0,
+        "storage": "postgres"}
+  4. Copy the service URL (for example https://nsp-cloud.onrender.com).
 
 Optional environment variables (Render dashboard > Environment):
   NSP_SECRET     long random text. Encrypts bot tokens at rest. render.yaml

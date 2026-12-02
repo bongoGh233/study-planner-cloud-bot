@@ -956,14 +956,22 @@ def _register_tenant(token, base):
                               "from BotFather."}
     existing = STORE.by_token(token)
     if existing:
+        username = existing.get("bot_username") or ""
+        if not username:                       # old workspaces may not know their own @name
+            info = _tg(token, "getMe")
+            if info.get("ok"):
+                username = (info.get("result") or {}).get("username", "") or ""
+                if username:
+                    STORE.update(existing["id"], bot_username=username)
+                    existing["bot_username"] = username
         if existing.get("chat_id"):
             _set_webhook(existing, base)
             return 200, {"status": "ready", "tenant_id": existing["id"],
-                         "api_key": existing["api_key"], "bot_username": existing.get("bot_username", ""),
+                         "api_key": existing["api_key"], "bot_username": username,
                          "chat_id": existing["chat_id"], "service_url": base}
         _tg(token, "deleteWebhook")
         return 200, {"status": "need_chat", "tenant_id": existing["id"],
-                     "api_key": existing["api_key"], "bot_username": existing.get("bot_username", ""),
+                     "api_key": existing["api_key"], "bot_username": username,
                      "service_url": base}
     if STORE.count() >= MAX_TENANTS:
         return 503, {"error": "N.S.P. Cloud is full right now. Try again later."}
